@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
+import asyncio
 import base64
 import concurrent.futures
 from contextlib import contextmanager
 import json
 import os
-from typing import Any, Dict, List, Optional
+import subprocess
+from typing import Any, Dict
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import csfd_tv
@@ -28,6 +30,48 @@ app.add_middleware(
 )
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# Registry of active FFmpeg processes keyed by stream session id (sid)
+_ACTIVE_FFMPEG_PROCS: Dict[str, asyncio.subprocess.Process] = {}
+_FFMPEG_LOCK = asyncio.Lock()
+
+
+async def _kill_process_safe(proc: asyncio.subprocess.Process):
+    if proc is None:
+        return
+    try:
+        if proc.returncode is None:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except Exception:
+        pass
+
+
+async def _register_ffmpeg_proc(sid: str, proc: asyncio.subprocess.Process):
+    if not sid:
+        return
+    async with _FFMPEG_LOCK:
+        old_proc = _ACTIVE_FFMPEG_PROCS.get(sid)
+        _ACTIVE_FFMPEG_PROCS[sid] = proc
+    if old_proc is not None and old_proc is not proc:
+        await _kill_process_safe(old_proc)
+
+
+async def _unregister_ffmpeg_proc(sid: str, proc: asyncio.subprocess.Process):
+    if not sid:
+        return
+    async with _FFMPEG_LOCK:
+        if _ACTIVE_FFMPEG_PROCS.get(sid) is proc:
+            _ACTIVE_FFMPEG_PROCS.pop(sid, None)
+
+
+@app.on_event("shutdown")
+async def _shutdown_ffmpeg_cleanup():
+    async with _FFMPEG_LOCK:
+        procs = list(_ACTIVE_FFMPEG_PROCS.values())
+        _ACTIVE_FFMPEG_PROCS.clear()
+    for p in procs:
+        await _kill_process_safe(p)
 
 
 @contextmanager
@@ -54,6 +98,13 @@ def _current_settings_copy() -> Dict[str, Any]:
     return dict(cur) if isinstance(cur, dict) else {}
 
 
+def _validate_media_url(url: str) -> str:
+    clean = str(url or "").strip()
+    if not clean.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Neplatná URL adresa videa.")
+    return clean
+
+
 @app.get("/")
 def serve_index():
     index_path = os.path.join(STATIC_DIR, "index.html")
@@ -73,6 +124,199 @@ def serve_manifest():
 @app.get("/api/health")
 def api_health():
     return {"status": "ok", "version": core.ADDON_VERSION}
+
+
+@app.get("/api/video-info")
+def api_video_info(url: str = Query(...)):
+    clean_url = _validate_media_url(url)
+    cmd = [
+        "ffprobe",
+        "-v", "quiet",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        "-user_agent", core.PREHRAJTO_USER_AGENT,
+        clean_url,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=12, check=False)
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="ffprobe není na serveru nainstalován.")
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="ffprobe vypršel časový limit při čtení videa.")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Chyba ffprobe: {exc}")
+
+    if res.returncode != 0 or not res.stdout:
+        raise HTTPException(status_code=400, detail="Nepodařilo se načíst metadata videa pomocí ffprobe.")
+
+    try:
+        probe = json.loads(res.stdout.decode("utf-8", errors="replace"))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Neplatný výstup z ffprobe.")
+
+    fmt = probe.get("format") or {}
+    streams = probe.get("streams") or []
+
+    duration = 0.0
+    try:
+        duration = float(fmt.get("duration") or 0.0)
+    except (ValueError, TypeError):
+        duration = 0.0
+
+    video_codec = ""
+    width = 0
+    height = 0
+    audio_streams = []
+    subtitle_streams = []
+    audio_rel_idx = 0
+    sub_rel_idx = 0
+
+    for st in streams:
+        ctype = str(st.get("codec_type") or "").lower()
+        tags = st.get("tags") or {}
+        if ctype == "video" and not video_codec:
+            video_codec = str(st.get("codec_name") or "")
+            width = int(st.get("width") or 0)
+            height = int(st.get("height") or 0)
+            if duration <= 0:
+                try:
+                    duration = float(st.get("duration") or 0.0)
+                except (ValueError, TypeError):
+                    pass
+        elif ctype == "audio":
+            lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip()
+            title = str(tags.get("title") or tags.get("TITLE") or "").strip()
+            audio_streams.append({
+                "index": audio_rel_idx,
+                "stream_index": int(st.get("index") or 0),
+                "codec": str(st.get("codec_name") or ""),
+                "channels": int(st.get("channels") or 2),
+                "language": lang,
+                "title": title,
+            })
+            audio_rel_idx += 1
+        elif ctype == "subtitle":
+            lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip()
+            title = str(tags.get("title") or tags.get("TITLE") or "").strip()
+            subtitle_streams.append({
+                "index": sub_rel_idx,
+                "stream_index": int(st.get("index") or 0),
+                "codec": str(st.get("codec_name") or ""),
+                "language": lang,
+                "title": title,
+            })
+            sub_rel_idx += 1
+
+    return {
+        "duration": round(max(0.0, duration), 3),
+        "video_codec": video_codec,
+        "width": width,
+        "height": height,
+        "audio_streams": audio_streams,
+        "subtitle_streams": subtitle_streams,
+    }
+
+
+@app.get("/api/stream")
+async def api_stream(
+    request: Request,
+    url: str = Query(...),
+    start: float = Query(0.0, ge=0.0),
+    audio_index: int = Query(0, ge=0),
+    sid: str = Query(""),
+):
+    clean_url = _validate_media_url(url)
+    clean_sid = core.SAFE_KEY_RE.sub("", sid or "")
+
+    # If a previous stream is running for the same sid (e.g. rapid scrub/seek), kill it first
+    if clean_sid:
+        async with _FFMPEG_LOCK:
+            existing = _ACTIVE_FFMPEG_PROCS.pop(clean_sid, None)
+        if existing is not None:
+            await _kill_process_safe(existing)
+
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-nostdin",
+        "-user_agent", core.PREHRAJTO_USER_AGENT,
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+    ]
+    if start > 0:
+        cmd.extend(["-ss", f"{start:.3f}"])
+
+    cmd.extend([
+        "-i", clean_url,
+        "-map", "0:v:0",
+        "-map", f"0:a:{audio_index}?",
+        "-sn", "-dn",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-ac", "2",
+        "-b:a", "192k",
+        "-threads", "1",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4",
+        "pipe:1",
+    ])
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="ffmpeg není na serveru nainstalován.")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Nepodařilo se spustit ffmpeg: {exc}")
+
+    await _register_ffmpeg_proc(clean_sid, proc)
+
+    async def stream_generator():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=0.5)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    continue
+                if not chunk:
+                    break
+                yield chunk
+        except (asyncio.CancelledError, GeneratorExit, BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            await _unregister_ffmpeg_proc(clean_sid, proc)
+            await _kill_process_safe(proc)
+
+    return StreamingResponse(
+        stream_generator(),
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "none",
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
+    )
+
+
+@app.api_route("/api/stream-stop", methods=["GET", "POST"])
+async def api_stream_stop(sid: str = Query("")):
+    clean_sid = core.SAFE_KEY_RE.sub("", sid or "")
+    if not clean_sid:
+        return {"ok": True}
+    async with _FFMPEG_LOCK:
+        proc = _ACTIVE_FFMPEG_PROCS.pop(clean_sid, None)
+    if proc is not None:
+        await _kill_process_safe(proc)
+    return {"ok": True}
 
 
 @app.get("/api/home")
