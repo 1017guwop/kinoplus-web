@@ -18,7 +18,7 @@
 </head>
 <body>
 
-  <!-- Fixní horní navigační lišta -->
+  <!-- Horní lišta -->
   <header class="navbar" id="navbar">
     <div class="nav-left">
       <div class="brand" onclick="navigate('home')">
@@ -82,31 +82,23 @@
     <div class="spinner-wrap" style="padding-top:140px;"><div class="spinner"></div><span>Načítám KinoPlus...</span></div>
   </main>
 
-  <!-- Spodní lišta pro iPhone / mobily -->
+  <!-- Spodní mobilní Netflix navigace (4 záložky: Domů, Novinky, Hledat, Můj profil) -->
   <nav class="mobile-bottom-nav" id="mobileNav">
     <button type="button" class="mobile-tab active" data-view="home" onclick="navigate('home')">
       <i data-lucide="home"></i>
       <span>Domů</span>
     </button>
-    <button type="button" class="mobile-tab" data-view="movies" onclick="navigate('movies')">
-      <i data-lucide="film"></i>
-      <span>Filmy</span>
-    </button>
-    <button type="button" class="mobile-tab" data-view="tv" onclick="navigate('tv')">
-      <i data-lucide="tv"></i>
-      <span>Seriály</span>
-    </button>
     <button type="button" class="mobile-tab" data-view="dubbed" onclick="navigate('dubbed')">
-      <i data-lucide="volume-2"></i>
-      <span>CZ Dabing</span>
+      <i data-lucide="flame"></i>
+      <span>Novinky</span>
     </button>
-    <button type="button" class="mobile-tab" data-view="csfd" onclick="navigate('csfd')">
-      <i data-lucide="calendar-days"></i>
-      <span>ČSFD TV</span>
+    <button type="button" class="mobile-tab" data-view="search" onclick="openMobileSearch()">
+      <i data-lucide="search"></i>
+      <span>Hledat</span>
     </button>
     <button type="button" class="mobile-tab" data-view="mylist" onclick="navigate('mylist')">
-      <i data-lucide="bookmark"></i>
-      <span>Seznam</span>
+      <i data-lucide="user"></i>
+      <span>Můj profil</span>
     </button>
   </nav>
 
@@ -121,6 +113,10 @@
 
   <div class="modal-backdrop" id="streamModal" onclick="if(event.target===this) closeModal('streamModal')">
     <div class="modal-box narrow" id="streamModalContent"></div>
+  </div>
+
+  <div class="modal-backdrop" id="genreModal" onclick="if(event.target===this) closeModal('genreModal')">
+    <div class="modal-box narrow" id="genreModalContent"></div>
   </div>
 
   <div class="modal-backdrop" id="settingsModal" onclick="if(event.target===this) closeModal('settingsModal')">
@@ -139,7 +135,7 @@
   <!-- Netflix-Style Web Video Player Overlay (HLS + iPhone PiP + AirPlay) -->
   <div class="player-overlay" id="playerOverlay">
     <div class="player-stage" id="playerStage">
-      <video id="html5Video" playsinline webkit-playsinline preload="auto"></video>
+      <video id="html5Video" playsinline webkit-playsinline x-webkit-airplay="allow" preload="auto"></video>
 
       <div class="player-spinner-overlay" id="playerSpinner">
         <div class="nf-spinner"></div>

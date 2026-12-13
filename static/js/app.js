@@ -82,10 +82,81 @@ async function ensureMetaLoaded() {
   return state.meta;
 }
 
+/* =====================================================================
+   Mobile Netflix Category Pills & Genre Bottom-Sheet
+   ===================================================================== */
+function buildMobileHomePillsHtml() {
+  return `
+    <div class="mobile-home-spacer">
+      <div class="mobile-home-pills" id="mobileHomePills">
+        <button type="button" class="chip-btn" onclick="navigate('movies')">Filmy</button>
+        <button type="button" class="chip-btn" onclick="navigate('tv')">Seriály</button>
+        <button type="button" class="chip-btn" onclick="navigate('dubbed')">Novinky dabované</button>
+        <button type="button" class="chip-btn" onclick="navigate('csfd')">ČSFD tipy</button>
+        <button type="button" class="chip-btn" onclick="openMobileGenrePicker()">
+          <span>Žánry</span>
+          ${iconHtml('chevron-down')}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+async function openMobileGenrePicker(mediaType = 'movie') {
+  const box = document.getElementById('genreModalContent');
+  box.innerHTML = `
+    <button type="button" class="modal-close" aria-label="Zavřít" onclick="closeModal('genreModal')">${iconHtml('x')}</button>
+    <div class="stream-header">
+      <h2>Vyberte žánr</h2>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <button type="button" class="chip-btn ${mediaType === 'movie' ? 'active' : ''}" onclick="openMobileGenrePicker('movie')">Filmy</button>
+        <button type="button" class="chip-btn ${mediaType === 'tv' ? 'active' : ''}" onclick="openMobileGenrePicker('tv')">Seriály</button>
+      </div>
+    </div>
+    <div class="spinner-wrap"><div class="spinner"></div><span>Načítám žánry...</span></div>
+  `;
+  refreshIcons(box);
+  openModal('genreModal');
+
+  const meta = await ensureMetaLoaded();
+  const genres = mediaType === 'tv' ? (meta.genres_tv || []) : (meta.genres_movie || []);
+  const gridHtml = genres.length
+    ? `<div class="genre-sheet-grid">${genres.map(g =>
+        `<button type="button" class="genre-sheet-btn" onclick="pickMobileGenre('${mediaType}', '${g.id}')">${escapeHtml(g.name)}</button>`
+      ).join('')}</div>`
+    : `<div class="empty-box" style="margin:20px;">Zadejte TMDB API klíč v Nastavení.</div>`;
+
+  box.innerHTML = `
+    <button type="button" class="modal-close" aria-label="Zavřít" onclick="closeModal('genreModal')">${iconHtml('x')}</button>
+    <div class="stream-header">
+      <h2>Vyberte žánr</h2>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <button type="button" class="chip-btn ${mediaType === 'movie' ? 'active' : ''}" onclick="openMobileGenrePicker('movie')">Filmy</button>
+        <button type="button" class="chip-btn ${mediaType === 'tv' ? 'active' : ''}" onclick="openMobileGenrePicker('tv')">Seriály</button>
+      </div>
+    </div>
+    <div style="max-height:66vh;overflow-y:auto;">${gridHtml}</div>
+  `;
+  refreshIcons(box);
+}
+
+async function pickMobileGenre(mediaType, genreId) {
+  closeModal('genreModal');
+  state.genresMediaType = mediaType;
+  state.selectedGenreId = String(genreId);
+  state.genresPage = 1;
+  setActiveNav('genres');
+  await loadGenresView();
+}
+
+/* =====================================================================
+   Home View
+   ===================================================================== */
 async function loadHomeView() {
   const root = document.getElementById('appRoot');
   if (!window.cachedHomeData) {
-    root.innerHTML = `<div class="spinner-wrap" style="padding-top:140px;"><div class="spinner"></div><span>Načítám KinoPlus...</span></div>`;
+    root.innerHTML = `${buildMobileHomePillsHtml()}<div class="spinner-wrap" style="padding-top:120px;"><div class="spinner"></div><span>Načítám KinoPlus...</span></div>`;
+    refreshIcons(root);
   }
   try {
     const data = await apiFetch('/api/home');
@@ -106,7 +177,7 @@ async function loadHomeView() {
         }).catch(() => {});
     }
   } catch (err) {
-    root.innerHTML = `<div class="page-section"><div class="empty-box"><h3>Chyba načítání</h3><p>${escapeHtml(err.message)}</p><button type="button" class="btn-play" onclick="openSettingsModal()">${iconHtml('settings')} Otevřít Nastavení</button></div></div>`;
+    root.innerHTML = `${buildMobileHomePillsHtml()}<div class="page-section"><div class="empty-box"><h3>Chyba načítání</h3><p>${escapeHtml(err.message)}</p><button type="button" class="btn-play" onclick="openSettingsModal()">${iconHtml('settings')} Otevřít Nastavení</button></div></div>`;
     refreshIcons(root);
   }
 }
@@ -116,6 +187,7 @@ function renderHomeView(data) {
   const root = document.getElementById('appRoot');
   const hero = data?.hero;
   const rows = data?.rows || {};
+  const isMobile = window.innerWidth <= 768;
   let heroHtml = '';
 
   if (data?.needs_tmdb_key) {
@@ -136,13 +208,16 @@ function renderHomeView(data) {
       </section>
     `;
   } else if (hero) {
-    const bgUrl = hero.landscape || hero.fanart || hero.poster || '/static/fanart.jpg';
+    const bgUrl = isMobile
+      ? (hero.poster || hero.landscape || hero.fanart || '/static/fanart.jpg')
+      : (hero.landscape || hero.fanart || hero.poster || '/static/fanart.jpg');
     const ratingHtml = formatCardRatingHtml(hero);
     const durMin = hero.duration ? `${Math.round(hero.duration / 60)} min` : '';
+    const inWl = isInWatchlist(hero.media_type, hero.id);
     registerCardBucket('hero_item', [hero]);
     heroHtml = `
       <section class="hero-section">
-        <div class="hero-card">
+        <div class="hero-card" onclick="openDetailModal('${escapeHtml(hero.media_type)}', ${hero.id})">
           <img class="hero-bg" src="${escapeHtml(bgUrl)}" alt="${escapeHtml(hero.title)}" onerror="this.src='/static/fanart.jpg'">
           <div class="hero-scrim"></div>
           <div class="hero-content">
@@ -162,9 +237,10 @@ function renderHomeView(data) {
               ${(hero.genres || []).slice(0, 3).map(g => `<span>• ${escapeHtml(g)}</span>`).join(' ')}
             </div>
             <p class="hero-overview">${escapeHtml(hero.overview || '')}</p>
-            <div class="hero-actions">
+            <div class="hero-actions" onclick="event.stopPropagation()">
               <button type="button" class="btn-play" onclick="quickPlayFromCache('hero_item', 0)">${iconHtml('play')} Přehrát</button>
-              <button type="button" class="btn-secondary" onclick="openDetailModal('${escapeHtml(hero.media_type)}', ${hero.id})">${iconHtml('info')} Více informací</button>
+              <button type="button" class="btn-secondary" onclick="quickToggleWatchlist('hero_item', 0)">${iconHtml(inWl ? 'check' : 'plus')} ${inWl ? 'V seznamu' : 'Můj seznam'}</button>
+              ${!isMobile ? `<button type="button" class="btn-secondary" onclick="openDetailModal('${escapeHtml(hero.media_type)}', ${hero.id})">${iconHtml('info')} Více informací</button>` : ''}
             </div>
           </div>
         </div>
@@ -183,7 +259,7 @@ function renderHomeView(data) {
     buildCarouselRowHtml('ČSFD TV tipy dne', rows.csfd_tips || [], 'home_csfd', "navigate('csfd')")
   ].join('');
 
-  root.innerHTML = `${heroHtml}<div class="rows-container">${rowsHtml}</div>`;
+  root.innerHTML = `${buildMobileHomePillsHtml()}${heroHtml}<div class="rows-container">${rowsHtml}</div>`;
   refreshIcons(root);
   initAllCarouselArrows();
 }
@@ -394,7 +470,7 @@ async function fetchCatalogItems(append = false) {
 }
 
 /* =====================================================================
-   Dubbed Releases
+   Dubbed / Novinky View
    ===================================================================== */
 function buildDubbedUrl(pageNum, tmdbPageNum) {
   return `/api/catalog?section=tmdb_feed&media_type=${state.dubbedMediaType}&feed=new_dubbed&page=${pageNum}&tmdb_page=${tmdbPageNum}`;
@@ -599,7 +675,7 @@ async function fetchGenresItems(append = false) {
 }
 
 /* =====================================================================
-   My List View
+   My Profile / My List View (Oblíbené + Seznamy + Nastavení KinoPlus)
    ===================================================================== */
 function renderMyListView() {
   clearPageObservers();
@@ -608,8 +684,9 @@ function renderMyListView() {
   root.innerHTML = `
     <section class="page-section">
       <div class="page-header">
-        <h1 class="page-title">Můj seznam</h1>
+        <h1 class="page-title">Můj profil a seznamy</h1>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn-play" style="padding:9px 16px;" onclick="openSettingsModal()">${iconHtml('settings')} Nastavení KinoPlus</button>
           ${hasTrakt ? `<button type="button" class="btn-secondary" style="padding:8px 14px;" onclick="syncTraktNow()">${iconHtml('refresh-cw')} Synchronizovat Trakt.tv</button>` : ''}
           ${state.history.length ? `<button type="button" class="chip-btn" onclick="clearHistory()">${iconHtml('trash-2')} Vymazat rozkoukané</button>` : ''}
         </div>
@@ -676,8 +753,22 @@ async function loadTraktRecommendations() {
 }
 
 /* =====================================================================
-   Search Drawer & Results
+   Search Drawer & Mobile Search Tab
    ===================================================================== */
+function openMobileSearch() {
+  setActiveNav('search');
+  const drawer = document.getElementById('searchDrawer');
+  if (drawer) {
+    drawer.classList.add('open');
+    renderSearchHistoryChips();
+    const inp = document.getElementById('searchInput');
+    if (inp) {
+      inp.focus();
+      setTimeout(() => inp.focus(), 60);
+    }
+  }
+}
+
 function toggleSearchDrawer() {
   const drawer = document.getElementById('searchDrawer');
   const isOpen = drawer.classList.toggle('open');
@@ -725,7 +816,7 @@ async function submitSearch(page = 1, append = false) {
     ].slice(0, 20);
     saveJson(STORAGE_KEYS.searchHistory, state.searchHistory);
     renderSearchHistoryChips();
-    setActiveNav('');
+    setActiveNav('search');
     document.getElementById('appRoot').innerHTML = `
       <section class="page-section">
         <h1 class="page-title" style="margin-bottom:18px;">Výsledky: „${escapeHtml(query)}“</h1>

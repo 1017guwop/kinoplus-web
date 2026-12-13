@@ -27,11 +27,9 @@ const playerState = {
   lastScrobbleState: ''
 };
 
-function isIosSafariBrowser() {
+function isIosDevice() {
   const ua = navigator.userAgent || '';
-  const isIosDevice = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  const isSafari = /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|Chrome|Android/i.test(ua);
-  return isIosDevice && isSafari;
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 }
 
 function getFileExtensionFromInfo(url, streamMeta) {
@@ -41,12 +39,16 @@ function getFileExtensionFromInfo(url, streamMeta) {
 }
 
 function canUseDirectPlay(url, streamMeta, probeInfo) {
+  // iPhone / iPad Safari vždy používá nativní HLS (/api/stream/hls) kvůli PiP, AirPlay, zvuku a titulkům
+  if (isIosDevice()) {
+    return false;
+  }
+
   const ext = getFileExtensionFromInfo(url, streamMeta);
   const isMp4Container = ext === 'mp4' || ext === 'm4v' || ext === 'mov';
   const isMkvOrAvi = ext === 'mkv' || ext === 'avi' || ext === 'wmv' || ext === 'flv';
   if (isMkvOrAvi) return false;
 
-  const isIosSafari = isIosSafariBrowser();
   if (probeInfo) {
     const vCodec = String(probeInfo.video_codec || '').toLowerCase();
     const audList = probeInfo.audio_streams || [];
@@ -54,15 +56,10 @@ function canUseDirectPlay(url, streamMeta, probeInfo) {
     const aCodec = audList.length === 1 ? String(audList[0].codec || '').toLowerCase() : 'aac';
     const isH264 = vCodec === 'h264' || vCodec === 'avc' || vCodec === 'avc1' || vCodec === '';
     const isWebAudio = aCodec === 'aac' || aCodec === 'mp3' || aCodec === 'mp4a' || aCodec === '';
-    if (isIosSafari) {
-      // iOS Safari umí nativní Direct Play pouze u MP4 (H264 + AAC/MP3 + 1 audio stopa) bez více stop
-      return isMp4Container && isH264 && isWebAudio && singleAudio;
-    }
     return isMp4Container || (isH264 && isWebAudio && singleAudio);
   }
 
-  // Rychlá heuristika před odpovědí ffprobe
-  if (isMp4Container && !streamMeta?.is_dolby && streamMeta?.codec_short !== 'HEVC' && !isIosSafari) {
+  if (isMp4Container && !streamMeta?.is_dolby && streamMeta?.codec_short !== 'HEVC') {
     return true;
   }
   return false;
@@ -243,13 +240,22 @@ function renderTracksPopover() {
   const pop = document.getElementById('tracksPopover');
   if (!pop) return;
 
+  const video = document.getElementById('html5Video');
   let audioTracks = [];
+
   if (playerState.hls && Array.isArray(playerState.hls.audioTracks) && playerState.hls.audioTracks.length) {
     audioTracks = playerState.hls.audioTracks.map((t, idx) => ({
       id: idx,
       label: [t.lang ? t.lang.toUpperCase() : '', t.name].filter(Boolean).join(' • ') || `Stopa ${idx + 1}`,
       selected: playerState.hls.audioTrack === idx,
       mode: 'hls'
+    }));
+  } else if (video && video.audioTracks && video.audioTracks.length > 1) {
+    audioTracks = Array.from(video.audioTracks).map((t, idx) => ({
+      id: idx,
+      label: [t.language ? t.language.toUpperCase() : '', t.label].filter(Boolean).join(' • ') || `Stopa ${idx + 1}`,
+      selected: Boolean(t.enabled),
+      mode: 'native'
     }));
   } else if (playerState.audioTracks.length) {
     audioTracks = playerState.audioTracks.map((a, idx) => ({
@@ -300,6 +306,17 @@ function selectPlayerAudioTrack(trackId, mode) {
     renderTracksPopover();
     wakePlayerControls();
     return;
+  }
+  if (mode === 'native') {
+    const video = document.getElementById('html5Video');
+    if (video && video.audioTracks) {
+      for (let i = 0; i < video.audioTracks.length; i++) {
+        video.audioTracks[i].enabled = (i === Number(trackId));
+      }
+      renderTracksPopover();
+      wakePlayerControls();
+      return;
+    }
   }
   const idxNum = Number(trackId) || 0;
   if (idxNum === playerState.audioIndex) return;
@@ -404,7 +421,7 @@ function updatePlayerHeaderMeta(probeInfo = null) {
   const resTag = probeInfo?.height ? `${probeInfo.height}p` : (st?.resolution || '');
   const codecTag = probeInfo?.video_codec ? probeInfo.video_codec.toUpperCase() : (st?.codec_short || 'H264');
   const hdrTag = st?.hdr_label || '';
-  const modeTag = playerState.isDirectPlay ? 'Direct Play' : 'HLS Remux';
+  const modeTag = playerState.isDirectPlay ? 'Direct Play' : 'HLS';
   metaEl.textContent = [resTag, codecTag, hdrTag, modeTag].filter(Boolean).join(' • ');
 }
 
@@ -462,6 +479,7 @@ function attachMediaSource(sourceUrl, isHls, token) {
   destroyHlsInstance();
 
   if (isHls) {
+    // iPhone / iPad Safari: nativní podpora HLS (.m3u8) v systémovém přehrávači (PiP + AirPlay + stopy)
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = sourceUrl;
       video.load();
@@ -530,7 +548,6 @@ function seekStreamTo(newStartSec, forceRemux = false) {
   const maxSec = playerState.totalDuration > 2 ? playerState.totalDuration - 2 : 999999;
   const targetSec = Math.max(0, Math.min(maxSec, Math.floor(newStartSec)));
 
-  // 1. Direct Play: okamžité nativní přetočení přes HTTP Range za 0,1 s
   if (playerState.isDirectPlay && !forceRemux) {
     showPlayerSpinner(true);
     video.currentTime = targetSec;
@@ -539,7 +556,6 @@ function seekStreamTo(newStartSec, forceRemux = false) {
     return;
   }
 
-  // 2. HLS: pokud cílový čas už je v bufferu, posuň pouze currentTime bez restartu FFmpeg
   if (!forceRemux && video.buffered && video.buffered.length > 0) {
     const localTarget = targetSec - playerState.startOffset;
     for (let i = 0; i < video.buffered.length; i++) {
@@ -552,7 +568,6 @@ function seekStreamTo(newStartSec, forceRemux = false) {
     }
   }
 
-  // 3. HLS mimo buffer: okamžitě ukonči starý FFmpeg, zobraz spinner a spusť nový ?start=
   const token = ++playerState.seekToken;
   playerState.isDirectPlay = false;
   playerState.swappingSrc = true;
@@ -613,21 +628,57 @@ function setPlayerVolume(val) {
 
 function togglePiP() {
   const video = document.getElementById('html5Video');
+  if (!video) return;
+
+  // 1. iOS Safari nativní Obraz v obraze (Picture-in-Picture)
+  if (typeof video.webkitSetPresentationMode === 'function') {
+    const canWebkitPip = typeof video.webkitSupportsPresentationMode !== 'function'
+      || video.webkitSupportsPresentationMode('picture-in-picture');
+    if (canWebkitPip) {
+      try {
+        const nextMode = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+        video.webkitSetPresentationMode(nextMode);
+        wakePlayerControls();
+        return;
+      } catch (err) {
+        showToast('Spusťte nejprve video a zkuste Obraz v obraze znovu');
+        return;
+      }
+    }
+  }
+
+  // 2. Standardní W3C Picture-in-Picture API (Chrome, Edge, macOS Safari)
   if (document.pictureInPictureElement) {
     document.exitPictureInPicture().catch(() => {});
-  } else if (video.requestPictureInPicture) {
-    video.requestPictureInPicture().catch(() => {});
-  } else if (typeof video.webkitSetPresentationMode === 'function') {
-    const mode = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
-    video.webkitSetPresentationMode(mode);
+  } else if (typeof video.requestPictureInPicture === 'function') {
+    video.requestPictureInPicture().catch(() => {
+      showToast('Obraz v obraze vyžaduje spuštěné video');
+    });
+  } else if (typeof video.webkitEnterFullscreen === 'function') {
+    // Záložní iPhone iOS přehrávač se systémovou ikonou PiP
+    video.webkitEnterFullscreen();
+  } else {
+    showToast('Obraz v obraze není v tomto prohlížeči podporován');
   }
   wakePlayerControls();
 }
 
 function triggerAirPlay() {
   const video = document.getElementById('html5Video');
-  if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
+  if (video && typeof video.webkitShowPlaybackTargetPicker === 'function') {
     video.webkitShowPlaybackTargetPicker();
+  }
+  wakePlayerControls();
+}
+
+function enterNativeIosFullscreen() {
+  const video = document.getElementById('html5Video');
+  if (video && typeof video.webkitEnterFullscreen === 'function') {
+    try {
+      video.webkitEnterFullscreen();
+    } catch {
+      showToast('Nativní iOS přehrávač bude dostupný po načtení videa');
+    }
   }
   wakePlayerControls();
 }
@@ -635,14 +686,21 @@ function triggerAirPlay() {
 function togglePlayerFullscreen() {
   const overlay = document.getElementById('playerOverlay');
   const video = document.getElementById('html5Video');
+
+  // Na iPhonu otevři přímo nativní iOS fullscreen přehrávač (má vlastní systémové PiP + AirPlay)
+  if (isIosDevice() && typeof video.webkitEnterFullscreen === 'function') {
+    enterNativeIosFullscreen();
+    return;
+  }
+
   if (!document.fullscreenElement && !document.webkitFullscreenElement) {
     if (overlay.requestFullscreen) {
       overlay.requestFullscreen().catch(() => {
-        if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+        if (typeof video.webkitEnterFullscreen === 'function') video.webkitEnterFullscreen();
       });
     } else if (overlay.webkitRequestFullscreen) {
       overlay.webkitRequestFullscreen();
-    } else if (video.webkitEnterFullscreen) {
+    } else if (typeof video.webkitEnterFullscreen === 'function') {
       video.webkitEnterFullscreen();
     }
   } else {
@@ -676,8 +734,15 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
   const titleEl = document.getElementById('playerTitle');
   const resumeBanner = document.getElementById('resumeBanner');
   const airplayBtn = document.getElementById('airplayBtn');
+  const pipBtn = document.getElementById('pipBtn');
   resumeBanner.style.display = 'none';
   closeAllPlayerPopovers();
+
+  // Garantované iOS Safari atributy přímo na <video>
+  video.setAttribute('playsinline', '');
+  video.setAttribute('webkit-playsinline', '');
+  video.setAttribute('x-webkit-airplay', 'allow');
+  video.playsInline = true;
 
   const epTag = (ctx.media_type === 'tv' && ctx.season && ctx.episode)
     ? ` S${String(ctx.season).padStart(2, '0')}E${String(ctx.episode).padStart(2, '0')}`
@@ -711,6 +776,9 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
   if (airplayBtn) {
     airplayBtn.style.display = window.WebKitPlaybackTargetAvailabilityEvent ? 'inline-flex' : 'none';
   }
+  if (pipBtn) {
+    pipBtn.classList.remove('active');
+  }
 
   document.getElementById('speedBtn').textContent = '1x';
   document.querySelectorAll('#speedPopover .nf-popover-option').forEach(el => {
@@ -729,7 +797,7 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
 
   const currentSid = playerState.sid;
 
-  // Synchronní start v rámci dotyku uživatele (okamžitý Direct Play u MP4 nebo rychlý HLS pro MKV)
+  // Na iPhone / iPad vždy HLS (/api/stream/hls); na ostatních Direct Play pokud je H264+AAC MP4
   if (optimisticDirect) {
     startDirectPlaySource(url, 0);
   } else {
@@ -747,7 +815,6 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
       }).catch(() => {});
   }
 
-  // Ověření přes ffprobe (/api/video-info): přesná délka + kontrola Direct Play vs. HLS
   apiFetch(`/api/video-info?url=${encodeURIComponent(url)}`)
     .then(info => {
       if (!playerState.active || playerState.sid !== currentSid) return;
@@ -758,7 +825,6 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
 
       const shouldDirect = canUseDirectPlay(url, stream, info);
       if (playerState.isDirectPlay && !shouldDirect) {
-        // MP4 měl např. AC3/DTS nebo více audio stop -> přepni na HLS remux
         const curPos = getActualPlayerTime();
         playerState.isDirectPlay = false;
         updatePlayerHeaderMeta(info);
@@ -768,7 +834,6 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
       }
 
       if (!playerState.isDirectPlay && shouldDirect && getActualPlayerTime() < 3) {
-        // Soubor bez přípony je ve skutečnosti čisté H264 + AAC MP4 -> přepni na Direct Play
         stopActiveStreamRequest();
         destroyHlsInstance();
         playerState.isDirectPlay = true;
@@ -827,6 +892,7 @@ function sendHtml5Scrobble(action) {
   const stage = document.getElementById('playerStage');
   const timelineWrap = document.getElementById('timelineWrap');
   const tooltip = document.getElementById('timelineTooltip');
+  const pipBtn = document.getElementById('pipBtn');
   if (!video || !stage || !timelineWrap) return;
 
   stage.addEventListener('mousemove', wakePlayerControls, { passive: true });
@@ -880,6 +946,18 @@ function sendHtml5Scrobble(action) {
     }, 260);
   });
 
+  video.addEventListener('webkitpresentationmodechanged', () => {
+    if (pipBtn) {
+      pipBtn.classList.toggle('active', video.webkitPresentationMode === 'picture-in-picture');
+    }
+  });
+  video.addEventListener('enterpictureinpicture', () => {
+    if (pipBtn) pipBtn.classList.add('active');
+  });
+  video.addEventListener('leavepictureinpicture', () => {
+    if (pipBtn) pipBtn.classList.remove('active');
+  });
+
   video.addEventListener('loadstart', () => {
     if (playerState.active) showPlayerSpinner(true);
   });
@@ -926,7 +1004,6 @@ function sendHtml5Scrobble(action) {
   video.addEventListener('error', () => {
     if (!playerState.active || playerState.swappingSrc) return;
     if (playerState.isDirectPlay) {
-      // Pokud nativní Direct Play selže (např. nepodporovaný kodek v prohlížeči), automaticky přepni na HLS remux
       const curPos = getActualPlayerTime();
       playerState.isDirectPlay = false;
       updatePlayerHeaderMeta();
