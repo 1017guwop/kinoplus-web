@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 import concurrent.futures
 import json
 import re
@@ -464,7 +464,7 @@ def trakt_sync_all(trakt_session, local_watchlist=None):
                     e_int = int(e_num)
                     if s_int > 0:
                         watched_count += 1
-if s_tmdb:
+                    if s_tmdb:
                         watched_episodes.append(f"{s_tmdb}:{s_int}:{e_int}")
             if s_tmdb and aired_eps > 0 and watched_count >= aired_eps:
                 watched_shows_completed.append(f"tv:{s_tmdb}")
