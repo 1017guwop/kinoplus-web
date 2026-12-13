@@ -1,5 +1,6 @@
 const playerState = {
   active: false,
+  isDirectPlay: false,
   rawUrl: '',
   subId: '',
   subtitleUrl: '',
@@ -20,10 +21,52 @@ const playerState = {
   dragRatio: 0,
   swappingSrc: false,
   seekToken: 0,
+  hlsFatalRetries: 0,
   controlsHideTimer: null,
   ctx: null,
   lastScrobbleState: ''
 };
+
+function isIosSafariBrowser() {
+  const ua = navigator.userAgent || '';
+  const isIosDevice = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isSafari = /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|Chrome|Android/i.test(ua);
+  return isIosDevice && isSafari;
+}
+
+function getFileExtensionFromInfo(url, streamMeta) {
+  const candidate = String(streamMeta?.name || url || '').split('?')[0].trim().toLowerCase();
+  const match = candidate.match(/\.([a-z0-9]{2,5})$/);
+  return match ? match[1] : '';
+}
+
+function canUseDirectPlay(url, streamMeta, probeInfo) {
+  const ext = getFileExtensionFromInfo(url, streamMeta);
+  const isMp4Container = ext === 'mp4' || ext === 'm4v' || ext === 'mov';
+  const isMkvOrAvi = ext === 'mkv' || ext === 'avi' || ext === 'wmv' || ext === 'flv';
+  if (isMkvOrAvi) return false;
+
+  const isIosSafari = isIosSafariBrowser();
+  if (probeInfo) {
+    const vCodec = String(probeInfo.video_codec || '').toLowerCase();
+    const audList = probeInfo.audio_streams || [];
+    const singleAudio = audList.length <= 1;
+    const aCodec = audList.length === 1 ? String(audList[0].codec || '').toLowerCase() : 'aac';
+    const isH264 = vCodec === 'h264' || vCodec === 'avc' || vCodec === 'avc1' || vCodec === '';
+    const isWebAudio = aCodec === 'aac' || aCodec === 'mp3' || aCodec === 'mp4a' || aCodec === '';
+    if (isIosSafari) {
+      // iOS Safari umí nativní Direct Play pouze u MP4 (H264 + AAC/MP3 + 1 audio stopa) bez více stop
+      return isMp4Container && isH264 && isWebAudio && singleAudio;
+    }
+    return isMp4Container || (isH264 && isWebAudio && singleAudio);
+  }
+
+  // Rychlá heuristika před odpovědí ffprobe
+  if (isMp4Container && !streamMeta?.is_dolby && streamMeta?.codec_short !== 'HEVC' && !isIosSafari) {
+    return true;
+  }
+  return false;
+}
 
 function formatClock(totalSeconds) {
   const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -88,7 +131,8 @@ function buildDirectStreamUrl(rawUrl, startSec, audioIdx, sid) {
 
 function getActualPlayerTime() {
   const video = document.getElementById('html5Video');
-  const cur = playerState.startOffset + (Number(video.currentTime) || 0);
+  const offset = playerState.isDirectPlay ? 0 : playerState.startOffset;
+  const cur = offset + (Number(video.currentTime) || 0);
   if (playerState.totalDuration > 0) {
     return Math.min(playerState.totalDuration, Math.max(0, cur));
   }
@@ -151,6 +195,10 @@ function toggleTimeDisplayMode() {
 function updatePlayerTimelineUI() {
   const video = document.getElementById('html5Video');
   const total = playerState.totalDuration || Number(video.duration) || 0;
+  if (playerState.isDirectPlay && Number(video.duration) > 0 && Number.isFinite(video.duration)) {
+    playerState.totalDuration = video.duration;
+  }
+
   const actual = playerState.isDragging
     ? playerState.dragRatio * total
     : getActualPlayerTime();
@@ -172,7 +220,8 @@ function updatePlayerTimelineUI() {
   }
 
   if (total > 0 && video.buffered && video.buffered.length > 0) {
-    const bufEnd = playerState.startOffset + video.buffered.end(video.buffered.length - 1);
+    const offset = playerState.isDirectPlay ? 0 : playerState.startOffset;
+    const bufEnd = offset + video.buffered.end(video.buffered.length - 1);
     const bufPct = Math.min(100, Math.max(pct, (bufEnd / total) * 100));
     document.getElementById('timelineBuffered').style.width = `${bufPct}%`;
   } else {
@@ -215,7 +264,7 @@ function renderTracksPopover() {
     ? `<div class="nf-popover-heading">Zvuková stopa</div>` + audioTracks.map(a =>
         `<button type="button" class="nf-popover-option ${a.selected ? 'selected' : ''}" onclick="selectPlayerAudioTrack(${a.id}, '${a.mode}')">${escapeHtml(a.label)}</button>`
       ).join('')
-    : `<div class="nf-popover-heading">Zvuková stopa</div><button type="button" class="nf-popover-option selected">AAC Stereo</button>`;
+    : `<div class="nf-popover-heading">Zvuková stopa</div><button type="button" class="nf-popover-option selected">Výchozí (AAC)</button>`;
 
   const subHtml = `
     <div class="nf-popover-heading" style="margin-top:4px;">Titulky</div>
@@ -255,6 +304,7 @@ function selectPlayerAudioTrack(trackId, mode) {
   const idxNum = Number(trackId) || 0;
   if (idxNum === playerState.audioIndex) return;
   playerState.audioIndex = idxNum;
+  playerState.isDirectPlay = false;
   renderTracksPopover();
   seekStreamTo(getActualPlayerTime(), true);
 }
@@ -295,6 +345,8 @@ async function switchPlayerStream(idx) {
 
   const curPos = getActualPlayerTime();
   showPlayerSpinner(true);
+  stopActiveStreamRequest();
+
   try {
     const res = await apiFetch('/api/resolve_stream', {
       method: 'POST',
@@ -311,13 +363,34 @@ async function switchPlayerStream(idx) {
       })
     });
     if (!playerState.active) return;
+
     playerState.rawUrl = res.url;
     playerState.subId = res.sub_id || playerState.subId;
     playerState.subtitleUrl = res.subtitle_url || playerState.subtitleUrl;
     playerState.streamMeta = st;
-    updatePlayerHeaderMeta();
+    playerState.useDirectFallback = false;
+    playerState.audioIndex = -1;
+    playerState.audioTracks = [];
+
+    let probeInfo = null;
+    try {
+      probeInfo = await apiFetch(`/api/video-info?url=${encodeURIComponent(res.url)}`);
+    } catch {}
+    if (!playerState.active) return;
+
+    if (probeInfo?.duration > 0) playerState.totalDuration = probeInfo.duration;
+    playerState.audioTracks = probeInfo?.audio_streams || [];
+    playerState.isDirectPlay = canUseDirectPlay(res.url, st, probeInfo);
+
+    updatePlayerHeaderMeta(probeInfo);
+    renderTracksPopover();
     renderQualityPopover();
-    seekStreamTo(curPos, true);
+
+    if (playerState.isDirectPlay) {
+      startDirectPlaySource(res.url, curPos);
+    } else {
+      seekStreamTo(curPos, true);
+    }
   } catch (err) {
     showPlayerSpinner(false);
     showToast(err.message);
@@ -331,7 +404,8 @@ function updatePlayerHeaderMeta(probeInfo = null) {
   const resTag = probeInfo?.height ? `${probeInfo.height}p` : (st?.resolution || '');
   const codecTag = probeInfo?.video_codec ? probeInfo.video_codec.toUpperCase() : (st?.codec_short || 'H264');
   const hdrTag = st?.hdr_label || '';
-  metaEl.textContent = [resTag, codecTag, hdrTag, 'AAC'].filter(Boolean).join(' • ');
+  const modeTag = playerState.isDirectPlay ? 'Direct Play' : 'HLS Remux';
+  metaEl.textContent = [resTag, codecTag, hdrTag, modeTag].filter(Boolean).join(' • ');
 }
 
 function triggerSkipFeedback(dir) {
@@ -351,12 +425,43 @@ function destroyHlsInstance() {
   }
 }
 
-function attachMediaSource(sourceUrl, isHls) {
+function stopActiveStreamRequest() {
+  if (!playerState.sid) return;
+  const url = `/api/stream-stop?sid=${encodeURIComponent(playerState.sid)}`;
+  fetch(url, { method: 'POST', keepalive: true }).catch(() => {});
+}
+
+function startDirectPlaySource(directUrl, startAtSec = 0) {
+  const video = document.getElementById('html5Video');
+  const token = ++playerState.seekToken;
+  playerState.isDirectPlay = true;
+  playerState.startOffset = 0;
+  playerState.swappingSrc = true;
+  showPlayerSpinner(true);
+  destroyHlsInstance();
+
+  video.src = directUrl;
+  video.load();
+  video.playbackRate = playerState.playbackRate;
+
+  const seekTarget = Math.max(0, Math.floor(startAtSec || 0));
+  if (seekTarget > 0) {
+    const onMeta = () => {
+      video.removeEventListener('loadedmetadata', onMeta);
+      if (playerState.active && playerState.seekToken === token && playerState.isDirectPlay) {
+        video.currentTime = seekTarget;
+      }
+    };
+    video.addEventListener('loadedmetadata', onMeta);
+  }
+  video.play().catch(() => {});
+}
+
+function attachMediaSource(sourceUrl, isHls, token) {
   const video = document.getElementById('html5Video');
   destroyHlsInstance();
 
   if (isHls) {
-    // iPhone / iPad Safari: nativní podpora HLS (PiP + AirPlay)
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = sourceUrl;
       video.load();
@@ -365,52 +470,54 @@ function attachMediaSource(sourceUrl, isHls) {
       return;
     }
 
-    // Desktop Chrome / Edge / Firefox / Android Chrome: Hls.js
     if (window.Hls && window.Hls.isSupported()) {
       const hls = new window.Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60
+        maxBufferLength: 24,
+        maxMaxBufferLength: 48
       });
       playerState.hls = hls;
+      playerState.hlsFatalRetries = 0;
       hls.loadSource(sourceUrl);
       hls.attachMedia(video);
+
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (!playerState.active || playerState.seekToken !== token) return;
         playerState.swappingSrc = false;
         renderTracksPopover();
         video.playbackRate = playerState.playbackRate;
         video.play().catch(() => {});
       });
+
       hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        if (!playerState.active || playerState.seekToken !== token) return;
         renderTracksPopover();
       });
+
       hls.on(window.Hls.Events.ERROR, (_, data) => {
-        if (!data || !data.fatal || !playerState.active) return;
-        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.startLoad();
-        } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+        if (!data || !data.fatal || !playerState.active || playerState.seekToken !== token) return;
+        if (playerState.hlsFatalRetries < 1 && data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+          playerState.hlsFatalRetries += 1;
           hls.recoverMediaError();
-        } else {
-          // Fallback na fragmentovaný MP4 stream
-          destroyHlsInstance();
-          playerState.useDirectFallback = true;
-          const fbUrl = buildDirectStreamUrl(
-            playerState.rawUrl,
-            playerState.startOffset,
-            Math.max(0, playerState.audioIndex),
-            playerState.sid
-          );
-          video.src = fbUrl;
-          video.load();
-          video.play().catch(() => {});
+          return;
         }
+        destroyHlsInstance();
+        playerState.useDirectFallback = true;
+        const fbUrl = buildDirectStreamUrl(
+          playerState.rawUrl,
+          playerState.startOffset,
+          Math.max(0, playerState.audioIndex),
+          playerState.sid
+        );
+        video.src = fbUrl;
+        video.load();
+        video.play().catch(() => {});
       });
       return;
     }
   }
 
-  // Fallback direct stream
   video.src = sourceUrl;
   video.load();
   video.playbackRate = playerState.playbackRate;
@@ -423,11 +530,20 @@ function seekStreamTo(newStartSec, forceRemux = false) {
   const maxSec = playerState.totalDuration > 2 ? playerState.totalDuration - 2 : 999999;
   const targetSec = Math.max(0, Math.min(maxSec, Math.floor(newStartSec)));
 
-  // Pokud cílový čas už leží v načteném bufferu, přeskočíme okamžitě lokálně bez restartu FFmpeg
+  // 1. Direct Play: okamžité nativní přetočení přes HTTP Range za 0,1 s
+  if (playerState.isDirectPlay && !forceRemux) {
+    showPlayerSpinner(true);
+    video.currentTime = targetSec;
+    updatePlayerTimelineUI();
+    wakePlayerControls();
+    return;
+  }
+
+  // 2. HLS: pokud cílový čas už je v bufferu, posuň pouze currentTime bez restartu FFmpeg
   if (!forceRemux && video.buffered && video.buffered.length > 0) {
     const localTarget = targetSec - playerState.startOffset;
     for (let i = 0; i < video.buffered.length; i++) {
-      if (localTarget >= video.buffered.start(i) && localTarget <= video.buffered.end(i) - 1) {
+      if (localTarget >= video.buffered.start(i) && localTarget <= video.buffered.end(i) - 0.5) {
         video.currentTime = localTarget;
         updatePlayerTimelineUI();
         wakePlayerControls();
@@ -436,21 +552,24 @@ function seekStreamTo(newStartSec, forceRemux = false) {
     }
   }
 
+  // 3. HLS mimo buffer: okamžitě ukonči starý FFmpeg, zobraz spinner a spusť nový ?start=
   const token = ++playerState.seekToken;
+  playerState.isDirectPlay = false;
   playerState.swappingSrc = true;
   playerState.startOffset = targetSec;
   showPlayerSpinner(true);
   updatePlayerTimelineUI();
 
   video.pause();
+  destroyHlsInstance();
+  stopActiveStreamRequest();
+
   const nextUrl = playerState.useDirectFallback
     ? buildDirectStreamUrl(playerState.rawUrl, targetSec, Math.max(0, playerState.audioIndex), playerState.sid)
     : buildHlsMasterUrl(playerState.rawUrl, targetSec, playerState.audioIndex, playerState.subId, playerState.sid);
 
-  attachMediaSource(nextUrl, !playerState.useDirectFallback);
-  if (playerState.seekToken === token) {
-    wakePlayerControls();
-  }
+  attachMediaSource(nextUrl, !playerState.useDirectFallback, token);
+  wakePlayerControls();
 }
 
 function togglePlayerPlay() {
@@ -581,9 +700,13 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
   playerState.subsEnabled = true;
   playerState.playbackRate = 1;
   playerState.swappingSrc = true;
-  playerState.seekToken = 0;
+  playerState.seekToken = 1;
+  playerState.hlsFatalRetries = 0;
   playerState.ctx = ctx;
   playerState.lastScrobbleState = '';
+
+  const optimisticDirect = canUseDirectPlay(url, stream, null);
+  playerState.isDirectPlay = optimisticDirect;
 
   if (airplayBtn) {
     airplayBtn.style.display = window.WebKitPlaybackTargetAvailabilityEvent ? 'inline-flex' : 'none';
@@ -604,21 +727,27 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
   refreshIcons(overlay);
   wakePlayerControls();
 
-  // Synchronní start HLS streamu v rámci uživatelského dotyku (iPhone Safari + Desktop)
-  const hlsMasterUrl = buildHlsMasterUrl(url, 0, -1, playerState.subId, playerState.sid);
-  attachMediaSource(hlsMasterUrl, true);
+  const currentSid = playerState.sid;
+
+  // Synchronní start v rámci dotyku uživatele (okamžitý Direct Play u MP4 nebo rychlý HLS pro MKV)
+  if (optimisticDirect) {
+    startDirectPlaySource(url, 0);
+  } else {
+    const hlsMasterUrl = buildHlsMasterUrl(url, 0, -1, playerState.subId, playerState.sid);
+    attachMediaSource(hlsMasterUrl, true, playerState.seekToken);
+  }
 
   if (subtitleUrl) {
     fetch(subtitleUrl)
       .then(r => r.ok ? r.text() : '')
       .then(vttText => {
-        if (!playerState.active || !vttText) return;
+        if (!playerState.active || playerState.sid !== currentSid || !vttText) return;
         playerState.subCues = parseVttCues(vttText);
         renderTracksPopover();
       }).catch(() => {});
   }
 
-  const currentSid = playerState.sid;
+  // Ověření přes ffprobe (/api/video-info): přesná délka + kontrola Direct Play vs. HLS
   apiFetch(`/api/video-info?url=${encodeURIComponent(url)}`)
     .then(info => {
       if (!playerState.active || playerState.sid !== currentSid) return;
@@ -626,6 +755,29 @@ function launchWebPlayer({ url, subId = '', subtitleUrl = '', stream = null, str
         playerState.totalDuration = info.duration;
       }
       playerState.audioTracks = info.audio_streams || [];
+
+      const shouldDirect = canUseDirectPlay(url, stream, info);
+      if (playerState.isDirectPlay && !shouldDirect) {
+        // MP4 měl např. AC3/DTS nebo více audio stop -> přepni na HLS remux
+        const curPos = getActualPlayerTime();
+        playerState.isDirectPlay = false;
+        updatePlayerHeaderMeta(info);
+        renderTracksPopover();
+        seekStreamTo(curPos, true);
+        return;
+      }
+
+      if (!playerState.isDirectPlay && shouldDirect && getActualPlayerTime() < 3) {
+        // Soubor bez přípony je ve skutečnosti čisté H264 + AAC MP4 -> přepni na Direct Play
+        stopActiveStreamRequest();
+        destroyHlsInstance();
+        playerState.isDirectPlay = true;
+        updatePlayerHeaderMeta(info);
+        renderTracksPopover();
+        startDirectPlaySource(url, getActualPlayerTime());
+        return;
+      }
+
       updatePlayerHeaderMeta(info);
       renderTracksPopover();
       updatePlayerTimelineUI();
@@ -734,6 +886,11 @@ function sendHtml5Scrobble(action) {
   video.addEventListener('waiting', () => {
     if (playerState.active) showPlayerSpinner(true);
   });
+  video.addEventListener('seeked', () => {
+    if (playerState.active && playerState.isDirectPlay) {
+      showPlayerSpinner(false);
+    }
+  });
   video.addEventListener('canplay', () => {
     playerState.swappingSrc = false;
     showPlayerSpinner(false);
@@ -767,7 +924,16 @@ function sendHtml5Scrobble(action) {
     updatePlayerPlayIcons();
   });
   video.addEventListener('error', () => {
-    if (playerState.active && !playerState.swappingSrc && !playerState.hls) {
+    if (!playerState.active || playerState.swappingSrc) return;
+    if (playerState.isDirectPlay) {
+      // Pokud nativní Direct Play selže (např. nepodporovaný kodek v prohlížeči), automaticky přepni na HLS remux
+      const curPos = getActualPlayerTime();
+      playerState.isDirectPlay = false;
+      updatePlayerHeaderMeta();
+      seekStreamTo(curPos, true);
+      return;
+    }
+    if (!playerState.hls) {
       showPlayerSpinner(false);
       showToast('Stream byl přerušen nebo není podporován');
     }
@@ -852,7 +1018,9 @@ function closeHtml5Player() {
     sendHtml5Scrobble('stop');
   }
   playerState.active = false;
+  playerState.isDirectPlay = false;
   playerState.swappingSrc = true;
+  ++playerState.seekToken;
   destroyHlsInstance();
   stopActiveStreamBeacon();
   video.pause();

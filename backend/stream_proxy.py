@@ -21,7 +21,7 @@ os.makedirs(HLS_ROOT_DIR, exist_ok=True)
 
 _PROBE_LOCK = threading.Lock()
 _PROBE_CACHE = {}
-_PROBE_TTL = 900
+_PROBE_TTL = 600
 
 _HLS_LOCK = asyncio.Lock()
 _HLS_SESSIONS = {}
@@ -66,16 +66,16 @@ def probe_video_info(url: str) -> dict:
     cmd = [
         "ffprobe",
         "-v", "quiet",
-        "-probesize", "2500000",
-        "-analyzeduration", "2500000",
         "-print_format", "json",
         "-show_format",
         "-show_streams",
         "-user_agent", PREHRAJTO_USER_AGENT,
+        "-probesize", "1000000",
+        "-analyzeduration", "1000000",
         clean_url,
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=8, check=False)
+        res = subprocess.run(cmd, capture_output=True, timeout=10, check=False)
     except FileNotFoundError:
         raise HTTPException(status_code=500, detail="ffprobe není na serveru nainstalován.")
     except subprocess.TimeoutExpired:
@@ -126,7 +126,7 @@ def probe_video_info(url: str) -> dict:
             audio_streams.append({
                 "index": audio_rel_idx,
                 "stream_index": int(st.get("index") or 0),
-                "codec": str(st.get("codec_name") or ""),
+                "codec": str(st.get("codec_name") or "").lower(),
                 "channels": int(st.get("channels") or 2),
                 "language": lang,
                 "title": title,
@@ -161,6 +161,29 @@ def probe_video_info(url: str) -> dict:
     return data
 
 
+def _extract_embedded_text_sub_vtt(url: str, sub_rel_index: int) -> str:
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-nostdin",
+        "-user_agent", PREHRAJTO_USER_AGENT,
+        "-probesize", "1000000",
+        "-analyzeduration", "1000000",
+        "-i", url,
+        "-map", f"0:s:{sub_rel_index}",
+        "-f", "webvtt",
+        "pipe:1",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+        if res.returncode == 0 and res.stdout:
+            return srt_to_vtt(res.stdout.decode("utf-8", errors="replace"))
+    except Exception as exc:
+        log(f"Embedded subtitle extraction skipped: {exc}")
+    return ""
+
+
 def shift_vtt_timestamps(vtt_text: str, offset_sec: float = 0.0) -> str:
     if not vtt_text or offset_sec <= 0.0:
         return vtt_text
@@ -192,8 +215,7 @@ def shift_vtt_timestamps(vtt_text: str, offset_sec: float = 0.0) -> str:
                     i += 1
                 i += 1
                 continue
-            shifted_line = f"{_fmt_sec(s_t)} --> {_fmt_sec(e_t)}"
-            out_lines.append(shifted_line)
+            out_lines.append(f"{_fmt_sec(s_t)} --> {_fmt_sec(e_t)}")
         else:
             out_lines.append(line)
         i += 1
@@ -219,16 +241,23 @@ def _cleanup_dir_safe(path: str):
             pass
 
 
+async def _dispose_old_hls_session(info: dict, remove_root: bool = False):
+    if not info:
+        return
+    await _kill_process_safe(info.get("proc"))
+    target_dir = info.get("root_dir") if remove_root else info.get("out_dir")
+    _cleanup_dir_safe(target_dir)
+
+
 async def _cleanup_stale_hls_sessions():
     now = time.time()
     stale = []
     async with _HLS_LOCK:
         for sid, info in list(_HLS_SESSIONS.items()):
-            if now - info.get("last_access", 0) > 1200:
+            if now - info.get("last_access", 0) > 1800:
                 stale.append(_HLS_SESSIONS.pop(sid))
     for info in stale:
-        await _kill_process_safe(info.get("proc"))
-        _cleanup_dir_safe(info.get("root_dir"))
+        await _dispose_old_hls_session(info, remove_root=True)
 
 
 async def stop_stream_session(sid: str):
@@ -243,8 +272,7 @@ async def stop_stream_session(sid: str):
     async with _HLS_LOCK:
         hls_info = _HLS_SESSIONS.pop(clean_sid, None)
     if hls_info is not None:
-        await _kill_process_safe(hls_info.get("proc"))
-        _cleanup_dir_safe(hls_info.get("root_dir"))
+        await _dispose_old_hls_session(hls_info, remove_root=True)
 
 
 async def shutdown_all_streams():
@@ -258,8 +286,7 @@ async def shutdown_all_streams():
         h_infos = list(_HLS_SESSIONS.values())
         _HLS_SESSIONS.clear()
     for info in h_infos:
-        await _kill_process_safe(info.get("proc"))
-        _cleanup_dir_safe(info.get("root_dir"))
+        await _dispose_old_hls_session(info, remove_root=True)
 
 
 def _pick_default_audio_idx(audio_streams, pref_lang_mode: int) -> int:
@@ -276,30 +303,15 @@ def _pick_default_audio_idx(audio_streams, pref_lang_mode: int) -> int:
     return int(audio_streams[0]["index"])
 
 
-def _video_bsf_args(video_codec: str) -> list:
-    vc = (video_codec or "").lower()
-    if vc in ("hevc", "h265"):
-        return ["-bsf:v", "hevc_mp4toannexb"]
-    if vc in ("h264", "avc"):
-        return ["-bsf:v", "h264_mp4toannexb"]
-    return []
-
-
-def _build_hls_ffmpeg_cmd(
-    clean_url: str,
-    out_dir: str,
-    start: float,
-    video_codec: str,
-    audio_streams: list,
-    default_audio_idx: int,
-    single_audio_idx: int = -1,
-):
+def _build_hls_ffmpeg_cmd(clean_url: str, out_dir: str, start: float, audio_streams: list, default_audio_idx: int, single_audio_idx: int = -1):
     cmd = [
         "ffmpeg",
         "-hide_banner",
         "-loglevel", "error",
         "-nostdin",
         "-user_agent", PREHRAJTO_USER_AGENT,
+        "-probesize", "1000000",
+        "-analyzeduration", "1000000",
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
@@ -309,10 +321,9 @@ def _build_hls_ffmpeg_cmd(
         cmd.extend(["-ss", f"{start:.3f}"])
     cmd.extend(["-i", clean_url, "-sn", "-dn"])
 
-    bsf_args = _video_bsf_args(video_codec)
     if len(audio_streams) > 1 and single_audio_idx < 0:
         tracks = audio_streams[:4]
-        cmd.extend(["-map", "0:v:0", "-c:v", "copy", *bsf_args])
+        cmd.extend(["-map", "0:v:0", "-c:v", "copy"])
         vmap_parts = ["v:0,agroup:aud,name:video"]
         for out_i, st in enumerate(tracks):
             src_i = int(st["index"])
@@ -321,6 +332,7 @@ def _build_hls_ffmpeg_cmd(
                 f"-c:a:{out_i}", "aac",
                 f"-ac:a:{out_i}", "2",
                 f"-b:a:{out_i}", "160k",
+                f"-filter:a:{out_i}", "aresample=async=1:first_pts=0",
             ])
             lang_code = _safe_token(st.get("language") or f"a{out_i}", f"a{out_i}").lower()
             raw_label = st.get("title") or st.get("language") or f"Audio{out_i + 1}"
@@ -329,11 +341,12 @@ def _build_hls_ffmpeg_cmd(
             vmap_parts.append(f"a:{out_i},agroup:aud,language:{lang_code},name:{disp_name},default:{is_def}")
 
         cmd.extend([
+            "-threads", "1",
             "-f", "hls",
-            "-hls_time", "3",
+            "-hls_time", "2",
             "-hls_list_size", "0",
             "-hls_playlist_type", "event",
-            "-hls_flags", "independent_segments+append_list",
+            "-hls_flags", "independent_segments",
             "-hls_segment_type", "mpegts",
             "-master_pl_name", "master.m3u8",
             "-var_stream_map", " ".join(vmap_parts),
@@ -347,15 +360,16 @@ def _build_hls_ffmpeg_cmd(
         "-map", "0:v:0",
         "-map", f"0:a:{target_aud}?",
         "-c:v", "copy",
-        *bsf_args,
+        "-af", "aresample=async=1:first_pts=0",
         "-c:a", "aac",
         "-ac", "2",
         "-b:a", "192k",
+        "-threads", "1",
         "-f", "hls",
-        "-hls_time", "3",
+        "-hls_time", "2",
         "-hls_list_size", "0",
         "-hls_playlist_type", "event",
-        "-hls_flags", "independent_segments+append_list",
+        "-hls_flags", "independent_segments",
         "-hls_segment_type", "mpegts",
         "-hls_segment_filename", os.path.join(out_dir, "seg_0_%05d.ts"),
         os.path.join(out_dir, "index.m3u8"),
@@ -407,7 +421,7 @@ def _rewrite_m3u8(raw_text: str, sid: str, gen: str, sub_id: str = "", start: fl
     return "\n".join(out) + "\n"
 
 
-async def _wait_for_hls_ready(proc, out_dir: str, is_master: bool, timeout_sec: float = 12.0) -> str:
+async def _wait_for_hls_ready(proc, out_dir: str, is_master: bool, timeout_sec: float = 10.0) -> str:
     target_pl = "master.m3u8" if is_master else "index.m3u8"
     pl_path = os.path.join(out_dir, target_pl)
     deadline = time.monotonic() + timeout_sec
@@ -422,7 +436,7 @@ async def _wait_for_hls_ready(proc, out_dir: str, is_master: bool, timeout_sec: 
                     return pl_path
                 if os.path.exists(os.path.join(out_dir, "stream_0.m3u8")):
                     return pl_path
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.08)
     return ""
 
 
@@ -435,101 +449,80 @@ async def start_hls_playlist(
 ):
     clean_url = validate_media_url(url)
     clean_sid = SAFE_KEY_RE.sub("", sid or "") or f"hls_{int(time.time() * 1000)}"
-    eff_sub_id = SAFE_KEY_RE.sub("", sub_id or "")
 
+    # Asynchronně na pozadí ukonči předchozí FFmpeg procesy pro toto sid, ať neblokují linku z Webshare
     async with _HLS_LOCK:
-        existing = _HLS_SESSIONS.get(clean_sid)
-        if (
-            existing
-            and existing.get("url") == clean_url
-            and abs(float(existing.get("start", 0.0)) - float(start)) < 0.5
-            and int(existing.get("audio_index", -1)) == int(audio_index)
-            and os.path.exists(existing.get("ready_path", ""))
-        ):
-            existing["last_access"] = time.time()
-            with open(existing["ready_path"], "r", encoding="utf-8", errors="replace") as fh:
-                raw_m3u8 = fh.read()
-            rewritten = _rewrite_m3u8(
-                raw_m3u8,
-                sid=clean_sid,
-                gen=existing["gen"],
-                sub_id=eff_sub_id or existing.get("sub_id", ""),
-                start=float(start),
-                is_master=bool(existing.get("is_master")),
-            )
-            return Response(
-                content=rewritten,
-                media_type="application/vnd.apple.mpegurl",
-                headers={
-                    "Cache-Control": "no-cache, no-store, must-revalidate",
-                    "X-Accel-Buffering": "no",
-                },
-            )
+        old_hls_info = _HLS_SESSIONS.pop(clean_sid, None)
+    if old_hls_info is not None:
+        asyncio.create_task(_dispose_old_hls_session(old_hls_info, remove_root=False))
 
-    await _cleanup_stale_hls_sessions()
+    async with _FMP4_LOCK:
+        old_fmp4 = _FMP4_PROCS.pop(clean_sid, None)
+    if old_fmp4 is not None:
+        asyncio.create_task(_kill_process_safe(old_fmp4))
+
+    asyncio.create_task(_cleanup_stale_hls_sessions())
 
     try:
         probe = await asyncio.to_thread(probe_video_info, clean_url)
     except Exception:
-        probe = {"video_codec": "", "audio_streams": [], "subtitle_streams": [], "duration": 0}
+        probe = {"audio_streams": [], "subtitle_streams": [], "duration": 0}
 
-    video_codec = probe.get("video_codec") or ""
     audio_streams = probe.get("audio_streams") or []
     pref_lang_mode = get_preferred_language_mode()
     default_aud = _pick_default_audio_idx(audio_streams, pref_lang_mode)
 
-    await stop_stream_session(clean_sid)
+    eff_sub_id = SAFE_KEY_RE.sub("", sub_id or "")
+    if not eff_sub_id:
+        text_subs = [s for s in (probe.get("subtitle_streams") or []) if s.get("is_text")]
+        if text_subs:
+            chosen_sub = next(
+                (s for s in text_subs if any(k in f"{s.get('language', '')} {s.get('title', '')}".lower() for k in ("cs", "cz", "ces", "cze", "sk", "slk", "slo"))),
+                None,
+            )
+            if chosen_sub is not None:
+                vtt_txt = await asyncio.to_thread(_extract_embedded_text_sub_vtt, clean_url, int(chosen_sub["index"]))
+                if vtt_txt:
+                    eff_sub_id = store_subtitle_vtt(vtt_txt) or ""
 
-    gen = str(int(time.time() * 1000))
+    gen = str(time.time_ns())
     sess_root = os.path.join(HLS_ROOT_DIR, clean_sid)
     out_dir = os.path.join(sess_root, gen)
     os.makedirs(out_dir, exist_ok=True)
 
     cmd, is_master = _build_hls_ffmpeg_cmd(
-        clean_url, out_dir, start, video_codec, audio_streams, default_aud, single_audio_idx=audio_index
+        clean_url, out_dir, start, audio_streams, default_aud, single_audio_idx=audio_index
     )
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
-    ready_path = await _wait_for_hls_ready(proc, out_dir, is_master, timeout_sec=12.0)
+    ready_path = await _wait_for_hls_ready(proc, out_dir, is_master, timeout_sec=10.0)
 
     if not ready_path and is_master:
         await _kill_process_safe(proc)
         _cleanup_dir_safe(out_dir)
         os.makedirs(out_dir, exist_ok=True)
         cmd, is_master = _build_hls_ffmpeg_cmd(
-            clean_url, out_dir, start, video_codec, audio_streams, default_aud, single_audio_idx=default_aud
+            clean_url, out_dir, start, audio_streams, default_aud, single_audio_idx=default_aud
         )
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-        ready_path = await _wait_for_hls_ready(proc, out_dir, False, timeout_sec=12.0)
+        ready_path = await _wait_for_hls_ready(proc, out_dir, False, timeout_sec=10.0)
 
     if not ready_path:
-        err_msg = ""
-        try:
-            if proc.stderr:
-                raw_err = await asyncio.wait_for(proc.stderr.read(500), timeout=0.5)
-                err_msg = raw_err.decode("utf-8", errors="replace").strip()
-        except Exception:
-            pass
-        if err_msg:
-            log(f"FFmpeg HLS error: {err_msg}")
         await _kill_process_safe(proc)
-        _cleanup_dir_safe(sess_root)
+        _cleanup_dir_safe(out_dir)
         raise HTTPException(status_code=502, detail="FFmpeg HLS remuxer se nepodařilo spustit včas.")
 
     async with _HLS_LOCK:
+        superseded = _HLS_SESSIONS.get(clean_sid)
         _HLS_SESSIONS[clean_sid] = {
             "proc": proc,
-            "url": clean_url,
-            "audio_index": int(audio_index),
-            "is_master": is_master,
-            "ready_path": ready_path,
             "root_dir": sess_root,
             "out_dir": out_dir,
             "gen": gen,
@@ -537,6 +530,8 @@ async def start_hls_playlist(
             "start": float(start),
             "last_access": time.time(),
         }
+    if superseded is not None and superseded.get("proc") is not proc:
+        asyncio.create_task(_dispose_old_hls_session(superseded, remove_root=False))
 
     with open(ready_path, "r", encoding="utf-8", errors="replace") as fh:
         raw_m3u8 = fh.read()
@@ -572,10 +567,10 @@ async def get_hls_sub_playlist(sid: str, gen: str, name: str):
             info["last_access"] = time.time()
 
     pl_path = os.path.join(HLS_ROOT_DIR, clean_sid, clean_gen, clean_name)
-    for _ in range(30):
+    for _ in range(50):
         if os.path.exists(pl_path) and os.path.getsize(pl_path) > 10:
             break
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.08)
     if not os.path.exists(pl_path):
         raise HTTPException(status_code=404, detail="HLS playlist nenalezen.")
 
@@ -606,10 +601,10 @@ async def get_hls_segment_file(sid: str, gen: str, name: str):
             info["last_access"] = time.time()
 
     seg_path = os.path.join(HLS_ROOT_DIR, clean_sid, clean_gen, clean_name)
-    for _ in range(40):
+    for _ in range(50):
         if os.path.exists(seg_path) and os.path.getsize(seg_path) > 0:
             break
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.08)
     if not os.path.exists(seg_path):
         raise HTTPException(status_code=404, detail="HLS segment nenalezen.")
 
@@ -640,6 +635,10 @@ def build_hls_subtitle_playlist(sub_id: str, offset: float = 0.0) -> Response:
     )
 
 
+# =============================================================================
+# Direct Fragmented MP4 Stream Fallback (/api/stream)
+# =============================================================================
+
 async def stream_direct_fmp4(
     request: Request,
     url: str,
@@ -654,7 +653,7 @@ async def stream_direct_fmp4(
         async with _FMP4_LOCK:
             existing = _FMP4_PROCS.pop(clean_sid, None)
         if existing is not None:
-            await _kill_process_safe(existing)
+            asyncio.create_task(_kill_process_safe(existing))
 
     cmd = [
         "ffmpeg",
@@ -662,6 +661,8 @@ async def stream_direct_fmp4(
         "-loglevel", "error",
         "-nostdin",
         "-user_agent", PREHRAJTO_USER_AGENT,
+        "-probesize", "1000000",
+        "-analyzeduration", "1000000",
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
@@ -676,44 +677,60 @@ async def stream_direct_fmp4(
         "-map", f"0:a:{audio_index}?",
         "-sn", "-dn",
         "-c:v", "copy",
+        "-af", "aresample=async=1:first_pts=0",
         "-c:a", "aac",
         "-ac", "2",
         "-b:a", "192k",
+        "-threads", "1",
         "-movflags", "frag_keyframe+empty_moov+default_base_moof",
         "-f", "mp4",
         "pipe:1",
     ])
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="ffmpeg není na serveru nainstalován.")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Nepodařilo se spustit ffmpeg: {exc}")
+
     if clean_sid:
         async with _FMP4_LOCK:
             _FMP4_PROCS[clean_sid] = proc
 
-    async def _iter_stream():
+    async def stream_generator():
         try:
             while True:
                 if await request.is_disconnected():
                     break
-                chunk = await proc.stdout.read(65536)
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=0.5)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    continue
                 if not chunk:
                     break
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit, BrokenPipeError, ConnectionResetError):
+            pass
         finally:
-            await _kill_process_safe(proc)
             if clean_sid:
                 async with _FMP4_LOCK:
                     if _FMP4_PROCS.get(clean_sid) is proc:
                         _FMP4_PROCS.pop(clean_sid, None)
+            await _kill_process_safe(proc)
 
     return StreamingResponse(
-        _iter_stream(),
+        stream_generator(),
         media_type="video/mp4",
         headers={
-            "Cache-Control": "no-cache, no-store",
+            "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
+            "Accept-Ranges": "none",
         },
     )
